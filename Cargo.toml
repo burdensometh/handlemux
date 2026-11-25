@@ -1,0 +1,27 @@
+[package]
+name = "handlemux"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Loopback socket accept and process handoff identity coordinator"
+
+[lib]
+name = "handlemux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "handlemuxd"
+path = "src/bin/handlemuxd.rs"
+
+[[bin]]
+name = "handlemux-worker"
+path = "src/bin/handlemux-worker.rs"
+
+[[bin]]
+name = "handlemuxctl"
+path = "src/bin/handlemuxctl.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

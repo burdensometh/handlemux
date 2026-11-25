@@ -1,0 +1,4 @@
+# Produced by fixtures/legacy/write-v1.sh; v1 had no boot nonce or lease epoch.
+1	1	7	0000000000000abc	worker-old	claimed
+1	2	7	0000000000000abc	worker-old	delivered:12
+1	3	8	0000000000000def	worker-next	closed
