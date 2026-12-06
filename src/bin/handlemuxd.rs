@@ -89,7 +89,7 @@ fn run() -> Result<()> {
     )?;
     let address = listener.local_addr()?;
     let worker_name = "worker-1";
-    let (mut child, mut control) = spawn_worker(worker_name)?;
+    let (mut child, control) = spawn_worker(worker_name)?;
     let mut control_reader = BufReader::new(control.try_clone()?);
     let mut generations = GenerationManager::new(1, worker_name)?;
     let mut leases = LeaseBook::default();
@@ -122,6 +122,21 @@ fn run() -> Result<()> {
             format!("ack={:016x}", envelope.ack_token()),
         )?;
         send_descriptor(control.as_raw_fd(), accepted.raw_fd(), &envelope)?;
+        let sent_at = std::time::Instant::now();
+        // The descriptor is delivered synchronously before the worker writes
+        // its ACK, so this instant is the same worker's receipt proof.
+        leases.record_received(accepted.id, envelope.lease_epoch, worker_name, sent_at)?;
+        generations.record_fd_received(
+            accepted.id.accept_generation,
+            worker_name,
+            accepted.id.to_string(),
+            sent_at,
+            None,
+        )?;
+        let offered_at = leases
+            .lease(accepted.id)
+            .map(|lease| lease.offered_at)
+            .unwrap_or(sent_at);
         let mut ack = String::new();
         control_reader.read_line(&mut ack)?;
         let fields: Vec<_> = ack.trim_end().split('\t').collect();
@@ -134,12 +149,15 @@ fn run() -> Result<()> {
             .map_err(|_| Error::InvalidEnvelope("invalid ack epoch".into()))?;
         let ack_token = u64::from_str_radix(fields[4], 16)
             .map_err(|_| Error::InvalidEnvelope("invalid ack token".into()))?;
-        leases.claim(ack_connection, ack_epoch, fields[3], ack_token)?;
-        generations.record_claim(
+        let ack_at = std::time::Instant::now();
+        leases.claim_at(ack_connection, ack_epoch, fields[3], ack_token, ack_at)?;
+        generations.record_claim_validated(
             accepted.id.accept_generation,
             worker_name,
             accepted.id.to_string(),
-            std::time::Instant::now(),
+            offered_at,
+            Some(sent_at),
+            ack_at,
         )?;
         receipts.append(
             ReceiptKind::Claimed,

@@ -33,6 +33,7 @@ pub enum Error {
     StaleLease { expected: u64, actual: u64 },
     WrongWorker { expected: String, actual: String },
     GenerationClosed(u64),
+    LateAcknowledgement { connection: String, generation: u64 },
     Invariant(String),
     Unsupported(String),
 }
@@ -55,6 +56,13 @@ impl fmt::Display for Error {
             Error::GenerationClosed(generation) => {
                 write!(f, "accept generation {generation} no longer accepts claims")
             }
+            Error::LateAcknowledgement {
+                connection,
+                generation,
+            } => write!(
+                f,
+                "late acknowledgement for {connection} in generation {generation} cannot claim"
+            ),
             Error::Invariant(msg) => write!(f, "invariant violated: {msg}"),
             Error::Unsupported(msg) => write!(f, "unsupported operation: {msg}"),
         }

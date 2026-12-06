@@ -11,10 +11,12 @@ pub struct GenerationSnapshot {
     pub worker: String,
     pub phase: GenerationPhase,
     pub claimed: BTreeSet<String>,
+    /// Received-but-uncommitted handoffs that must be isolated on retirement.
+    pub pending_fds: BTreeSet<String>,
 }
 
 impl GenerationSnapshot {
-    pub const VERSION: u8 = 2;
+    pub const VERSION: u8 = 3;
 
     pub fn from_state(state: &GenerationState) -> Self {
         Self {
@@ -23,6 +25,7 @@ impl GenerationSnapshot {
             worker: state.worker.clone(),
             phase: state.phase,
             claimed: state.claimed.clone(),
+            pending_fds: state.pending_fds.clone(),
         }
     }
 
@@ -43,12 +46,17 @@ impl GenerationSnapshot {
             body.extend_from_slice(&(connection.len() as u16).to_be_bytes());
             body.extend_from_slice(connection.as_bytes());
         }
+        body.extend_from_slice(&(self.pending_fds.len() as u32).to_be_bytes());
+        for connection in &self.pending_fds {
+            body.extend_from_slice(&(connection.len() as u16).to_be_bytes());
+            body.extend_from_slice(connection.as_bytes());
+        }
         body.extend_from_slice(&digest64(&body).to_be_bytes());
         body
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 1 + 1 + 8 + 2 + 4 + 8 {
+        if bytes.len() < 1 + 1 + 8 + 2 + 4 + 4 + 8 {
             return Err(Error::Invariant("truncated generation snapshot".into()));
         }
         let body_len = bytes.len() - 8;
@@ -81,6 +89,13 @@ impl GenerationSnapshot {
                 return Err(Error::Invariant("duplicate claimed connection".into()));
             }
         }
+        let pending_count = take_u32(bytes, &mut cursor, body_len)? as usize;
+        let mut pending_fds = BTreeSet::new();
+        for _ in 0..pending_count {
+            if !pending_fds.insert(take_string(bytes, &mut cursor, body_len)?) {
+                return Err(Error::Invariant("duplicate pending handoff".into()));
+            }
+        }
         if cursor != body_len {
             return Err(Error::Invariant("generation snapshot trailing bytes".into()));
         }
@@ -90,6 +105,7 @@ impl GenerationSnapshot {
             worker,
             phase,
             claimed,
+            pending_fds,
         })
     }
 }

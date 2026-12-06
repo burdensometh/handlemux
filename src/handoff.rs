@@ -147,6 +147,10 @@ pub struct Lease {
     pub offered_at: Instant,
     pub deadline: Instant,
     pub attempts: u32,
+    /// Instant at which the offering worker proved it received the descriptor.
+    /// Absent when no such proof was recorded; a late ACK cannot claim then.
+    pub received_at: Option<Instant>,
+    pub claimed_at: Option<Instant>,
 }
 
 #[derive(Debug, Default)]
@@ -193,6 +197,8 @@ impl LeaseBook {
                 offered_at: now,
                 deadline: now + timeout,
                 attempts,
+                received_at: None,
+                claimed_at: None,
             },
         );
         Ok(envelope)
@@ -204,6 +210,20 @@ impl LeaseBook {
         lease_epoch: u64,
         worker: &str,
         ack_token: u64,
+    ) -> Result<&Lease> {
+        self.claim_at(connection, lease_epoch, worker, ack_token, Instant::now())
+    }
+
+    /// Claim a lease at an explicit instant.  An ACK that arrives after the
+    /// offer deadline is rejected unless this same worker proved it received
+    /// the descriptor before the deadline.
+    pub fn claim_at(
+        &mut self,
+        connection: ConnectionId,
+        lease_epoch: u64,
+        worker: &str,
+        ack_token: u64,
+        now: Instant,
     ) -> Result<&Lease> {
         let lease = self
             .leases
@@ -230,14 +250,79 @@ impl LeaseBook {
                 actual: lease_epoch,
             });
         }
+        if lease.state == LeaseState::Claimed {
+            return Ok(lease);
+        }
+        if now >= lease.deadline {
+            let timely = lease
+                .received_at
+                .is_some_and(|received| received < lease.deadline);
+            if !timely {
+                return Err(Error::LateAcknowledgement {
+                    connection: connection.to_string(),
+                    generation: connection.accept_generation,
+                });
+            }
+        }
         lease.state = LeaseState::Claimed;
+        lease.claimed_at = Some(now);
         Ok(lease)
     }
 
+    /// Record that the same worker received the descriptor at `received_at`.
+    /// Returns false when that receipt missed the offer deadline, in which
+    /// case the lease is revoked so no late ACK can promote it.
+    pub fn record_received(
+        &mut self,
+        connection: ConnectionId,
+        lease_epoch: u64,
+        worker: &str,
+        received_at: Instant,
+    ) -> Result<bool> {
+        let lease = self
+            .leases
+            .get_mut(&connection)
+            .ok_or_else(|| Error::UnknownConnection(connection.to_string()))?;
+        if lease.envelope.lease_epoch != lease_epoch {
+            return Err(Error::StaleLease {
+                expected: lease.envelope.lease_epoch,
+                actual: lease_epoch,
+            });
+        }
+        if lease.envelope.worker != worker {
+            return Err(Error::WrongWorker {
+                expected: lease.envelope.worker.clone(),
+                actual: worker.to_owned(),
+            });
+        }
+        if lease.state == LeaseState::Claimed {
+            lease.received_at.get_or_insert(received_at);
+            return Ok(true);
+        }
+        if received_at >= lease.deadline {
+            if lease.state == LeaseState::Offered {
+                lease.state = LeaseState::Revoked;
+            }
+            return Ok(false);
+        }
+        lease.received_at = Some(received_at);
+        Ok(true)
+    }
+
+    /// Revoke offers whose deadline passed without a pre-deadline receipt
+    /// proof.  Offers backed by a timely receipt stay pending so a late ACK
+    /// carrying that proof may still commit; forced retirement isolates the
+    /// rest.
     pub fn revoke_expired(&mut self, now: Instant) -> Vec<HandoffEnvelope> {
         let mut revoked = Vec::new();
         for lease in self.leases.values_mut() {
             if lease.state == LeaseState::Offered && now >= lease.deadline {
+                let timely = lease
+                    .received_at
+                    .is_some_and(|received| received < lease.deadline);
+                if timely {
+                    continue;
+                }
                 lease.state = LeaseState::Revoked;
                 revoked.push(lease.envelope.clone());
             }
@@ -247,6 +332,27 @@ impl LeaseBook {
 
     pub fn lease(&self, connection: ConnectionId) -> Option<&Lease> {
         self.leases.get(&connection)
+    }
+
+    pub fn iter_offered(&self) -> impl Iterator<Item = &Lease> {
+        self.leases
+            .values()
+            .filter(|lease| lease.state == LeaseState::Offered)
+    }
+
+    /// Force-revoke a still-offered lease.  Already claimed leases are
+    /// untouched: an owner's byte stream must not be interrupted.
+    pub fn revoke(&mut self, connection: ConnectionId, lease_epoch: u64) -> bool {
+        match self.leases.get_mut(&connection) {
+            Some(lease)
+                if lease.envelope.lease_epoch == lease_epoch
+                    && lease.state == LeaseState::Offered =>
+            {
+                lease.state = LeaseState::Revoked;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn finish(&mut self, connection: ConnectionId) -> Option<Lease> {
