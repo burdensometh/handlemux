@@ -93,7 +93,11 @@ impl IdentityRegistry {
             }
             entry.state = RegistryState::Closed;
             entry.changed_at = now;
-            (entry.id.socket_cookie, entry.numeric_fd, entry.id.accept_generation)
+            (
+                entry.id.socket_cookie,
+                entry.numeric_fd,
+                entry.id.accept_generation,
+            )
         };
         self.open_cookie.remove(&cookie);
         self.open_fd.remove(&fd);
@@ -151,8 +155,95 @@ impl IdentityRegistry {
             .filter(|entry| entry.state != RegistryState::Closed)
             .count();
         if open != self.open_cookie.len() || open != self.open_fd.len() {
-            return Err(Error::Invariant("live identity index cardinality differs".into()));
+            return Err(Error::Invariant(
+                "live identity index cardinality differs".into(),
+            ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::AddressFamily;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn endpoints(family: AddressFamily, local_port: u16, peer_port: u16) -> EndpointFingerprint {
+        match family {
+            AddressFamily::Ipv4 => EndpointFingerprint::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer_port),
+            )
+            .unwrap(),
+            AddressFamily::Ipv6 => EndpointFingerprint::new(
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), local_port),
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), peer_port),
+            )
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn reused_numeric_fd_maps_to_new_identity_but_old_receipt_stays_stable() {
+        let mut registry = IdentityRegistry::default();
+        let now = Instant::now();
+
+        // Old connection: generation 1, sequence 1, kernel cookie 0x1111, FD 7.
+        let old_id = ConnectionId::new(1, 1, 1, 0x1111).unwrap();
+        registry
+            .register(old_id, endpoints(AddressFamily::Ipv4, 1000, 2001), 7, now)
+            .unwrap();
+        assert_eq!(registry.by_fd(7).unwrap().id, old_id);
+        assert_eq!(registry.by_cookie(0x1111).unwrap().id, old_id);
+
+        // The old connection closes: its indexes are released but the
+        // terminal entry remains available as evidence.
+        registry.close(old_id, now).unwrap();
+        assert!(registry.by_fd(7).is_none());
+        assert!(registry.by_cookie(0x1111).is_none());
+        let old_entry = registry.entry(old_id).unwrap();
+        assert_eq!(old_entry.state, RegistryState::Closed);
+        assert_eq!(old_entry.numeric_fd, 7);
+        assert_eq!(old_entry.id.socket_cookie, 0x1111);
+
+        // The kernel recycles numeric FD 7 for a brand-new IPv6 connection in
+        // generation 2.  Registration must succeed and the FD index must now
+        // point at the new identity; the old receipt (keyed by the full
+        // ConnectionId including its cookie) still resolves to the old entry.
+        let new_id = ConnectionId::new(2, 2, 1, 0x2222).unwrap();
+        registry
+            .register(new_id, endpoints(AddressFamily::Ipv6, 1001, 2002), 7, now)
+            .unwrap();
+        assert_eq!(registry.by_fd(7).unwrap().id, new_id);
+        assert_eq!(registry.by_cookie(0x2222).unwrap().id, new_id);
+        assert_eq!(registry.entry(old_id).unwrap().state, RegistryState::Closed);
+        assert_eq!(
+            registry.entry(new_id).unwrap().endpoints.family,
+            AddressFamily::Ipv6
+        );
+        assert_ne!(old_id, new_id);
+        registry.check_invariants().unwrap();
+
+        // Re-registering a live FD number is still rejected while the entry is
+        // open (a genuine aliasing attempt, not kernel reuse after close).
+        let alias = ConnectionId::new(2, 2, 2, 0x3333).unwrap();
+        assert!(registry
+            .register(alias, endpoints(AddressFamily::Ipv4, 1002, 2003), 7, now)
+            .is_err());
+    }
+
+    #[test]
+    fn duplicate_live_cookie_is_rejected() {
+        let mut registry = IdentityRegistry::default();
+        let now = Instant::now();
+        let first = ConnectionId::new(1, 1, 1, 0xdead).unwrap();
+        let second = ConnectionId::new(1, 1, 2, 0xdead).unwrap();
+        registry
+            .register(first, endpoints(AddressFamily::Ipv4, 1, 2), 10, now)
+            .unwrap();
+        assert!(registry
+            .register(second, endpoints(AddressFamily::Ipv4, 3, 4), 11, now)
+            .is_err());
     }
 }

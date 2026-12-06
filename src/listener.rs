@@ -2,8 +2,12 @@
 
 pub mod admission;
 pub mod batch;
+pub mod multi;
 
-use crate::identity::{ConnectionId, EndpointFingerprint, IdentityAllocator};
+pub use crate::identity::SharedIdentityAllocator;
+pub use multi::{AcceptPump, ListenerEndpoint, ListenerSet, MultiListener};
+
+use crate::identity::{AddressFamily, ConnectionId, EndpointFingerprint, IdentityAllocator};
 use crate::{digest64, Error, Result};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -53,12 +57,28 @@ impl AcceptedConnection {
 #[derive(Debug)]
 pub struct LoopbackListener {
     socket: TcpListener,
-    allocator: IdentityAllocator,
+    allocator: SharedIdentityAllocator,
+    family: AddressFamily,
     accepted: u64,
 }
 
 impl LoopbackListener {
+    /// Bind a loopback listener with a private allocator.
+    ///
+    /// This preserves the original single-listener flow.  For several
+    /// listeners that must share one generation/sequence space, use
+    /// [`LoopbackListener::bind_shared`] with a cloned
+    /// [`SharedIdentityAllocator`].
     pub fn bind(address: SocketAddr, allocator: IdentityAllocator) -> Result<Self> {
+        Self::bind_shared(address, SharedIdentityAllocator::from_allocator(allocator))
+    }
+
+    /// Bind a loopback listener that draws identities from a shared allocator.
+    ///
+    /// Every listener constructed with clones of the same handle shares the
+    /// monotonic accept generation and connection sequence; allocation and
+    /// generation advance are serialized inside the handle.
+    pub fn bind_shared(address: SocketAddr, allocator: SharedIdentityAllocator) -> Result<Self> {
         if !address.ip().is_loopback() {
             return Err(Error::Unsupported(format!(
                 "refusing non-loopback listener {address}"
@@ -66,15 +86,28 @@ impl LoopbackListener {
         }
         let socket = TcpListener::bind(address)?;
         socket.set_nonblocking(false)?;
+        let local = socket.local_addr()?;
         Ok(Self {
             socket,
             allocator,
+            family: AddressFamily::of_socket_addr(&local),
             accepted: 0,
         })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.socket.local_addr()?)
+    }
+
+    /// Endpoint family this listener is bound to (`ipv4` for `127.0.0.1`,
+    /// `ipv6` for `::1`).
+    pub fn family(&self) -> AddressFamily {
+        self.family
+    }
+
+    /// Raw listening socket descriptor, used by multi-listener polling.
+    pub fn raw_fd(&self) -> RawFd {
+        self.socket.as_raw_fd()
     }
 
     pub fn generation(&self) -> u64 {

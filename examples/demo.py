@@ -16,10 +16,13 @@ def digest64(data: bytes) -> int:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("address", help="HOST:PORT printed by handlemuxd")
+    parser.add_argument("address", help="HOST:PORT printed by handlemuxd; IPv6 uses [::1]:PORT")
     parser.add_argument("--payload", default="HandleMux\0byte-proof")
     args = parser.parse_args()
     host, port = args.address.rsplit(":", 1)
+    # SocketAddr Display renders IPv6 hosts in brackets; getaddrinfo does not
+    # want them, so strip the brackets for both families.
+    host = host.strip("[]")
     payload = args.payload.encode("utf-8")
     frame = struct.pack(">IQQ", len(payload), 1, digest64(payload)) + payload
     with socket.create_connection((host, int(port)), timeout=5) as stream:

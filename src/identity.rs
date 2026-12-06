@@ -1,12 +1,83 @@
 //! Stable connection identity and endpoint fingerprints.
 
 pub mod registry;
+pub mod shared;
+
+pub use shared::{SharedAllocator, SharedIdentityAllocator};
 
 use crate::{digest64, hex, unhex, Error, Result};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Endpoint address family of one listener/connection.
+///
+/// Every accepted identity stays bound to the family of the listener socket it
+/// arrived on.  The family is carried explicitly alongside the kernel cookie
+/// and the textual endpoints so an IPv4 and an IPv6 loopback connection can
+/// never be merged even when numeric descriptor numbers are reused.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum AddressFamily {
+    Ipv4,
+    Ipv6,
+}
+
+impl AddressFamily {
+    /// Derive the family from an IP address.
+    pub fn of_ip(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(_) => Self::Ipv4,
+            IpAddr::V6(_) => Self::Ipv6,
+        }
+    }
+
+    /// Derive the family from a socket address.
+    pub fn of_socket_addr(addr: &SocketAddr) -> Self {
+        Self::of_ip(addr.ip())
+    }
+
+    /// Stable machine-readable name used in receipts and diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "ipv4",
+            Self::Ipv6 => "ipv6",
+        }
+    }
+
+    /// Parse the family names accepted by CLI and test helpers.
+    pub fn parse(text: &str) -> Result<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "ipv4" | "v4" | "4" | "inet" | "af_inet" => Ok(Self::Ipv4),
+            "ipv6" | "v6" | "6" | "inet6" | "af_inet6" => Ok(Self::Ipv6),
+            other => Err(Error::InvalidIdentity(format!(
+                "unknown address family {other:?}"
+            ))),
+        }
+    }
+
+    pub fn is_ipv4(self) -> bool {
+        matches!(self, Self::Ipv4)
+    }
+
+    pub fn is_ipv6(self) -> bool {
+        matches!(self, Self::Ipv6)
+    }
+}
+
+impl fmt::Display for AddressFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AddressFamily {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
 
 /// Identity version written into receipts and handoff envelopes.
 pub const IDENTITY_VERSION: u8 = 2;
@@ -41,7 +112,9 @@ impl ConnectionId {
             return Err(Error::InvalidIdentity("sequence must be non-zero".into()));
         }
         if socket_cookie == 0 {
-            return Err(Error::InvalidIdentity("socket cookie must be non-zero".into()));
+            return Err(Error::InvalidIdentity(
+                "socket cookie must be non-zero".into(),
+            ));
         }
         Ok(Self {
             boot_nonce,
@@ -119,8 +192,14 @@ impl FromStr for ConnectionId {
 
 /// Addresses are kept alongside the kernel cookie.  They are not unique by
 /// themselves, but are valuable evidence when a receipt is inspected later.
+///
+/// `family` is the family of the local (listener) endpoint and is fixed for
+/// the lifetime of the fingerprint: a `127.0.0.1` listener only ever yields
+/// [`AddressFamily::Ipv4`] fingerprints and an `::1` listener only
+/// [`AddressFamily::Ipv6`] ones.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointFingerprint {
+    pub family: AddressFamily,
     pub local: SocketAddr,
     pub peer: SocketAddr,
 }
@@ -132,7 +211,16 @@ impl EndpointFingerprint {
                 "HandleMux only accepts loopback endpoint fingerprints".into(),
             ));
         }
-        Ok(Self { local, peer })
+        Ok(Self {
+            family: AddressFamily::of_socket_addr(&local),
+            local,
+            peer,
+        })
+    }
+
+    /// Family of the listener socket this fingerprint was captured on.
+    pub fn address_family(&self) -> AddressFamily {
+        self.family
     }
 
     pub fn canonical(&self) -> String {
@@ -171,16 +259,18 @@ impl IdentityAllocator {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::InvalidIdentity("clock before Unix epoch".into()))?;
         let pid = u64::from(std::process::id());
-        let mixed = digest64(&[
-            &time.as_nanos().to_be_bytes()[..],
-            &pid.to_be_bytes()[..],
-        ]
-        .concat());
+        let mixed =
+            digest64(&[&time.as_nanos().to_be_bytes()[..], &pid.to_be_bytes()[..]].concat());
         Self::new(mixed.max(1), generation)
     }
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Next sequence value that [`IdentityAllocator::next`] will hand out.
+    pub fn next_sequence(&self) -> u64 {
+        self.next_sequence
     }
 
     pub fn next(&mut self, socket_cookie: u64) -> Result<ConnectionId> {
@@ -189,12 +279,7 @@ impl IdentityAllocator {
             .next_sequence
             .checked_add(1)
             .ok_or_else(|| Error::Invariant("connection sequence exhausted".into()))?;
-        ConnectionId::new(
-            self.boot_nonce,
-            self.generation,
-            sequence,
-            socket_cookie,
-        )
+        ConnectionId::new(self.boot_nonce, self.generation, sequence, socket_cookie)
     }
 
     pub fn advance_generation(&mut self, generation: u64) -> Result<()> {
