@@ -46,6 +46,8 @@ pub fn verify_receipts(receipts: &[Receipt]) -> VerificationReport {
     report.checked_connections = by_connection.len();
     for (connection, entries) in by_connection {
         let mut accepted = false;
+        let mut offer_epoch: u64 = 0;
+        let mut intent: Option<crate::proof::ClaimProof> = None;
         let mut owner: Option<(&str, u64)> = None;
         let mut last_watermark = 0;
         let mut closed = false;
@@ -68,7 +70,65 @@ pub fn verify_receipts(receipts: &[Receipt]) -> VerificationReport {
                     }
                     accepted = true;
                 }
+                ReceiptKind::Offered => {
+                    offer_epoch = entry.lease_epoch;
+                }
+                ReceiptKind::ClaimIntent => match crate::proof::ClaimProof::from_receipt(entry) {
+                    Ok(proof) => {
+                        if owner.is_some() {
+                            report.findings.push(VerificationFinding {
+                                connection: Some(connection),
+                                code: "intent_after_owner",
+                                detail: "claim intent follows an existing owner".into(),
+                            });
+                        }
+                        if proof.lease_epoch != offer_epoch {
+                            report.findings.push(VerificationFinding {
+                                connection: Some(connection),
+                                code: "intent_without_offer",
+                                detail: format!(
+                                    "intent epoch {} disagrees with offered epoch {}",
+                                    proof.lease_epoch, offer_epoch
+                                ),
+                            });
+                        }
+                        intent = Some(proof);
+                    }
+                    Err(error) => report.findings.push(VerificationFinding {
+                        connection: Some(connection),
+                        code: "malformed_claim_proof",
+                        detail: error.to_string(),
+                    }),
+                },
                 ReceiptKind::Claimed => {
+                    let proof = crate::proof::ClaimProof::from_receipt(entry).ok();
+                    if let Some(proof) = &proof {
+                        if proof.lease_epoch != offer_epoch {
+                            report.findings.push(VerificationFinding {
+                                connection: Some(connection),
+                                code: "claim_without_offer",
+                                detail: format!(
+                                    "claim epoch {} disagrees with offered epoch {}",
+                                    proof.lease_epoch, offer_epoch
+                                ),
+                            });
+                        }
+                        if let Some(intent) = &intent {
+                            if intent != proof {
+                                report.findings.push(VerificationFinding {
+                                    connection: Some(connection),
+                                    code: "claim_proof_mismatch",
+                                    detail: "claim proof differs from the published intent".into(),
+                                });
+                            }
+                        }
+                    } else {
+                        report.findings.push(VerificationFinding {
+                            connection: Some(connection),
+                            code: "malformed_claim_proof",
+                            detail: "claimed receipt lacks a valid claim proof".into(),
+                        });
+                    }
                     if let Some(existing) = owner {
                         if existing != (entry.worker.as_str(), entry.lease_epoch) {
                             report.findings.push(VerificationFinding {
@@ -199,5 +259,95 @@ mod tests {
             receipt(3, "b", 2, ReceiptKind::Claimed),
         ]);
         assert!(report.findings.iter().any(|item| item.code == "multiple_owner"));
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use crate::proof::ClaimProof;
+
+    fn id(cookie: u64) -> ConnectionId {
+        ConnectionId::new(1, 1, cookie, cookie + 30).unwrap()
+    }
+
+    fn receipt(sequence: u64, kind: ReceiptKind, connection: ConnectionId, epoch: u64, worker: &str, bytes: u64, detail: String) -> Receipt {
+        Receipt {
+            sequence,
+            unix_nanos: sequence as u128,
+            kind,
+            connection,
+            lease_epoch: epoch,
+            worker: worker.into(),
+            delivered_bytes: bytes,
+            detail,
+        }
+    }
+
+    fn clean_pair() -> (Receipt, Receipt) {
+        let connection = id(1);
+        let proof = ClaimProof::new(connection, "worker-1", 1, 0xaa, 0).unwrap();
+        (
+            receipt(1, ReceiptKind::ClaimIntent, connection, 1, "worker-1", 0, proof.detail()),
+            receipt(2, ReceiptKind::Claimed, connection, 1, "worker-1", 0, proof.detail()),
+        )
+    }
+
+    #[test]
+    fn intent_and_matching_claim_are_clean() {
+        let (intent, claim) = clean_pair();
+        let connection = intent.connection;
+        let report = verify_receipts(&[
+            receipt(0, ReceiptKind::Accepted, connection, 0, "", 0, String::new()),
+            receipt(1, ReceiptKind::Offered, connection, 1, "worker-1", 0, String::new()),
+            receipt(2, ReceiptKind::ClaimIntent, connection, 1, "worker-1", 0, intent.detail),
+            receipt(3, ReceiptKind::Claimed, connection, 1, "worker-1", 0, claim.detail),
+        ]);
+        assert!(report.is_clean(), "{:?}", report.findings);
+    }
+
+    #[test]
+    fn claim_that_disagrees_with_intent_is_reported() {
+        let (_, claim) = clean_pair();
+        let connection = claim.connection;
+        let other = ClaimProof::new(connection, "worker-2", 1, 0xbb, 0).unwrap();
+        let report = verify_receipts(&[
+            receipt(0, ReceiptKind::Accepted, connection, 0, "", 0, String::new()),
+            receipt(1, ReceiptKind::Offered, connection, 1, "worker-1", 0, String::new()),
+            receipt(2, ReceiptKind::ClaimIntent, connection, 1, "worker-2", 0, other.detail()),
+            receipt(3, ReceiptKind::Claimed, connection, 1, "worker-1", 0, claim.detail),
+        ]);
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "claim_proof_mismatch"));
+    }
+
+    #[test]
+    fn claimed_receipt_without_a_proof_is_reported() {
+        let connection = id(2);
+        let report = verify_receipts(&[
+            receipt(0, ReceiptKind::Accepted, connection, 0, "", 0, String::new()),
+            receipt(1, ReceiptKind::Claimed, connection, 1, "worker-1", 0, "legacy text".into()),
+        ]);
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "malformed_claim_proof"));
+    }
+
+    #[test]
+    fn intent_at_the_wrong_epoch_is_reported() {
+        let connection = id(3);
+        let proof = ClaimProof::new(connection, "worker-1", 2, 0xcc, 0).unwrap();
+        let report = verify_receipts(&[
+            receipt(0, ReceiptKind::Accepted, connection, 0, "", 0, String::new()),
+            receipt(1, ReceiptKind::Offered, connection, 1, "worker-1", 0, String::new()),
+            receipt(2, ReceiptKind::ClaimIntent, connection, 2, "worker-1", 0, proof.detail()),
+        ]);
+        assert!(report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "intent_without_offer"));
     }
 }

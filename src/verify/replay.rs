@@ -10,6 +10,7 @@ pub struct ReplayedConnection {
     pub accepted: bool,
     pub offered_epoch: u64,
     pub owner: Option<(String, u64)>,
+    pub pending_proof: Option<crate::proof::ClaimProof>,
     pub delivered_watermark: u64,
     pub terminal: bool,
 }
@@ -56,19 +57,55 @@ impl ReplayState {
             }
             ReceiptKind::Claimed => {
                 ensure_accepted(state)?;
+                let claimed = crate::proof::ClaimProof::from_receipt(receipt)?;
+                if claimed.lease_epoch != state.offered_epoch {
+                    return Err(Error::StaleLease {
+                        expected: state.offered_epoch,
+                        actual: claimed.lease_epoch,
+                    });
+                }
+                match &state.owner {
+                    Some(owner) if owner != &(claimed.worker.clone(), claimed.lease_epoch) => {
+                        return Err(Error::DuplicateConnection(claimed.connection.to_string()))
+                    }
+                    None => state.owner = Some((claimed.worker.clone(), claimed.lease_epoch)),
+                    _ => {}
+                }
+                if let Some(proof) = &state.pending_proof {
+                    if proof != &claimed {
+                        return Err(Error::Invariant(
+                            "claim disagrees with the published intent proof".into(),
+                        ));
+                    }
+                }
+                // The claim inherits the watermark the worker observed.
+                if claimed.delivered_watermark > state.delivered_watermark {
+                    state.delivered_watermark = claimed.delivered_watermark;
+                }
+                state.pending_proof = None;
+            }
+            ReceiptKind::ClaimIntent => {
+                ensure_accepted(state)?;
                 if receipt.lease_epoch != state.offered_epoch {
                     return Err(Error::StaleLease {
                         expected: state.offered_epoch,
                         actual: receipt.lease_epoch,
                     });
                 }
-                match &state.owner {
-                    Some(owner) if owner != &(receipt.worker.clone(), receipt.lease_epoch) => {
-                        return Err(Error::DuplicateConnection(receipt.connection.to_string()))
-                    }
-                    None => state.owner = Some((receipt.worker.clone(), receipt.lease_epoch)),
-                    _ => {}
+                if state.owner.is_some() {
+                    return Err(Error::Invariant(
+                        "claim intent follows an existing owner".into(),
+                    ));
                 }
+                let proof = crate::proof::ClaimProof::from_receipt(receipt)?;
+                if let Some(existing) = &state.pending_proof {
+                    if existing != &proof {
+                        return Err(Error::Invariant(
+                            "claim intent disagrees with the pending proof".into(),
+                        ));
+                    }
+                }
+                state.pending_proof = Some(proof);
             }
             ReceiptKind::Delivered => {
                 let owner = state

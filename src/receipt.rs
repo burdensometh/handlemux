@@ -14,6 +14,9 @@ pub enum ReceiptKind {
     Accepted,
     Queued,
     Offered,
+    /// Durable publish intent: the proof that will be claimed, written
+    /// before the descriptor may leave the coordinator.
+    ClaimIntent,
     Claimed,
     Delivered,
     Closed,
@@ -27,6 +30,7 @@ impl fmt::Display for ReceiptKind {
             ReceiptKind::Accepted => "accepted",
             ReceiptKind::Queued => "queued",
             ReceiptKind::Offered => "offered",
+            ReceiptKind::ClaimIntent => "intent",
             ReceiptKind::Claimed => "claimed",
             ReceiptKind::Delivered => "delivered",
             ReceiptKind::Closed => "closed",
@@ -45,6 +49,7 @@ impl FromStr for ReceiptKind {
             "accepted" => Ok(Self::Accepted),
             "queued" => Ok(Self::Queued),
             "offered" => Ok(Self::Offered),
+            "intent" => Ok(Self::ClaimIntent),
             "claimed" => Ok(Self::Claimed),
             "delivered" => Ok(Self::Delivered),
             "closed" => Ok(Self::Closed),
@@ -213,7 +218,12 @@ impl ReceiptLog {
 }
 
 fn read_all(path: &Path) -> Result<Vec<Receipt>> {
-    let file = File::open(path)?;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        // A log that has not been created yet is simply empty.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
     let mut output = Vec::new();
     for (index, line) in BufReader::new(file).lines().enumerate() {
         let line = line?;

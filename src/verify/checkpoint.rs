@@ -35,6 +35,15 @@ impl VerificationCheckpoint {
                 }
                 None => body.push(0),
             }
+            match &state.pending_proof {
+                Some(proof) => {
+                    let encoded = proof.encode();
+                    body.push(1);
+                    body.extend_from_slice(&(encoded.len() as u16).to_be_bytes());
+                    body.extend_from_slice(&encoded);
+                }
+                None => body.push(0),
+            }
             body.extend_from_slice(&state.delivered_watermark.to_be_bytes());
             body.push(u8::from(state.terminal));
         }
@@ -82,6 +91,17 @@ impl VerificationCheckpoint {
             } else {
                 None
             };
+            let pending_proof = if take_flag(bytes, &mut cursor, body_len)? {
+                let length = take_u32(bytes, &mut cursor, body_len)? as usize;
+                if cursor + length > body_len {
+                    return Err(Error::Invariant("truncated checkpoint proof".into()));
+                }
+                let proof = crate::proof::ClaimProof::decode(&bytes[cursor..cursor + length])?;
+                cursor += length;
+                Some(proof)
+            } else {
+                None
+            };
             let delivered_watermark = take_u64(bytes, &mut cursor, body_len)?;
             let terminal = take_flag(bytes, &mut cursor, body_len)?;
             if connections
@@ -91,6 +111,7 @@ impl VerificationCheckpoint {
                         accepted,
                         offered_epoch,
                         owner,
+                        pending_proof,
                         delivered_watermark,
                         terminal,
                     },
@@ -189,6 +210,7 @@ mod tests {
                         accepted: true,
                         offered_epoch: 2,
                         owner: Some(("worker".into(), 2)),
+                        pending_proof: None,
                         delivered_watermark: 44,
                         terminal: false,
                     },
