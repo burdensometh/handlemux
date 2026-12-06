@@ -11,6 +11,9 @@ pub enum GenerationPhase {
     Active,
     Draining,
     Retired,
+    /// A cutover was undone: this generation must never receive new claims,
+    /// while the generation it displaced is restored to active.
+    RolledBack,
 }
 
 #[derive(Clone, Debug)]
@@ -113,8 +116,59 @@ impl GenerationManager {
         match state.phase {
             GenerationPhase::Active => true,
             GenerationPhase::Draining => state.drain_deadline.is_some_and(|deadline| now < deadline),
-            GenerationPhase::Retired => false,
+            GenerationPhase::Retired | GenerationPhase::RolledBack => false,
         }
+    }
+
+    /// Undo a cutover: mark the failed candidate generation rolled back and
+    /// restore the generation it displaced.  A draining generation that still
+    /// owns connections is restored to `Active`; an already *rolled-back*
+    /// generation can never be restored.  A generation that merely retired
+    /// because all its connections closed is still a valid dispatch target and
+    /// is reactivated.
+    pub fn rollback(&mut self, failed_generation: u64) -> Result<u64> {
+        if failed_generation != self.active {
+            return Err(Error::Invariant(format!(
+                "can only roll back the active generation {failed_generation}, active is {}",
+                self.active
+            )));
+        }
+        let restored = self
+            .states
+            .iter()
+            .rev()
+            .find(|(generation, state)| {
+                **generation != failed_generation
+                    && state.phase != GenerationPhase::RolledBack
+            })
+            .map(|(generation, _)| *generation)
+            .ok_or_else(|| {
+                Error::Invariant(
+                    "no restorable, non-rolled-back generation precedes the failed candidate"
+                        .into(),
+                )
+            })?;
+        {
+            let failed = self
+                .states
+                .get_mut(&failed_generation)
+                .expect("active generation exists");
+            if matches!(failed.phase, GenerationPhase::RolledBack) {
+                return Err(Error::Invariant(format!(
+                    "generation {failed_generation} already rolled back"
+                )));
+            }
+            failed.phase = GenerationPhase::RolledBack;
+            failed.drain_deadline = None;
+        }
+        let restored_state = self
+            .states
+            .get_mut(&restored)
+            .expect("restored generation exists");
+        restored_state.phase = GenerationPhase::Active;
+        restored_state.drain_deadline = None;
+        self.active = restored;
+        Ok(restored)
     }
 
     pub fn record_claim(
@@ -191,6 +245,26 @@ mod tests {
         generations.record_close(1, "c1").unwrap();
         assert_eq!(generations.state(1).unwrap().phase, GenerationPhase::Retired);
         assert!(generations.eligible_for_new_claim(2, "b", Instant::now()));
+        generations.check_invariants().unwrap();
+    }
+
+    #[test]
+    fn rollback_restores_draining_generation_and_rejects_candidate_claims() {
+        let mut generations = GenerationManager::new(1, "a").unwrap();
+        let now = Instant::now();
+        generations.record_claim(1, "a", "c1", now).unwrap();
+        generations
+            .activate(2, "b", Duration::from_secs(60))
+            .unwrap();
+        // While draining, the old generation may still finish in-flight claims.
+        assert!(generations.eligible_for_new_claim(1, "a", Instant::now()));
+        assert_eq!(generations.rollback(2).unwrap(), 1);
+        assert_eq!(generations.active_generation(), 1);
+        assert_eq!(generations.state(2).unwrap().phase, GenerationPhase::RolledBack);
+        assert_eq!(generations.state(1).unwrap().phase, GenerationPhase::Active);
+        // The restored old worker keeps its existing claim and can take new ones.
+        assert!(generations.eligible_for_new_claim(1, "a", Instant::now()));
+        assert!(!generations.eligible_for_new_claim(2, "b", Instant::now()));
         generations.check_invariants().unwrap();
     }
 }

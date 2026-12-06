@@ -32,6 +32,15 @@ pub enum ControlMessage {
 }
 
 impl ControlMessage {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Ack { .. } => "ACK",
+            Self::Progress { .. } => "PROGRESS",
+            Self::Complete { .. } => "COMPLETE",
+            Self::Reject { .. } => "REJECT",
+        }
+    }
+
     pub fn line(&self) -> String {
         match self {
             Self::Ack {

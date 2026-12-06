@@ -14,7 +14,10 @@ pub struct GenerationSnapshot {
 }
 
 impl GenerationSnapshot {
-    pub const VERSION: u8 = 2;
+    /// Current snapshot encoding.  Version 2 files remain readable; the bump
+    /// records that a fourth phase (`RolledBack`) may now appear.
+    pub const VERSION: u8 = 3;
+    pub const LEGACY_VERSION: u8 = 2;
 
     pub fn from_state(state: &GenerationState) -> Self {
         Self {
@@ -31,6 +34,7 @@ impl GenerationSnapshot {
             GenerationPhase::Active => 1u8,
             GenerationPhase::Draining => 2,
             GenerationPhase::Retired => 3,
+            GenerationPhase::RolledBack => 4,
         };
         let mut body = Vec::new();
         body.push(self.version);
@@ -60,7 +64,7 @@ impl GenerationSnapshot {
         let mut cursor = 0usize;
         let version = bytes[cursor];
         cursor += 1;
-        if version != Self::VERSION {
+        if version != Self::VERSION && version != Self::LEGACY_VERSION {
             return Err(Error::Invariant(format!(
                 "unsupported generation snapshot version {version}"
             )));
@@ -69,6 +73,7 @@ impl GenerationSnapshot {
             1 => GenerationPhase::Active,
             2 => GenerationPhase::Draining,
             3 => GenerationPhase::Retired,
+            4 => GenerationPhase::RolledBack,
             value => return Err(Error::Invariant(format!("invalid phase {value}"))),
         };
         cursor += 1;

@@ -4,6 +4,8 @@ pub mod protocol;
 pub mod coordinator;
 pub mod window;
 
+pub use protocol::ControlMessage;
+
 use crate::identity::ConnectionId;
 use crate::{digest64, Error, Result};
 use std::collections::HashMap;

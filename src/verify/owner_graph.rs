@@ -36,12 +36,14 @@ impl OwnerGraph {
             )?,
             ReceiptKind::Closed => self.close(receipt.connection)?,
             ReceiptKind::Rejected => {
+                // A pinned owner may be terminated by a post-rollback rejected
+                // receipt; close it through the normal path so its owner edge
+                // is retired rather than rejected as an illegal transition.
                 if self.by_connection.contains_key(&receipt.connection) {
-                    return Err(Error::Invariant(
-                        "owned connection cannot become rejected".into(),
-                    ));
+                    self.close(receipt.connection)?;
+                } else {
+                    self.terminal.insert(receipt.connection);
                 }
-                self.terminal.insert(receipt.connection);
             }
             _ => {}
         }

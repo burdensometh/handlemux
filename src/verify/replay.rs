@@ -94,9 +94,10 @@ impl ReplayState {
             }
             ReceiptKind::Rejected => {
                 ensure_accepted(state)?;
-                if state.owner.is_some() {
-                    return Err(Error::Invariant("rejected connection already has owner".into()));
-                }
+                // A rejected receipt may terminate a pinned candidate claim
+                // after a rollback; in that case the owner must remain on
+                // record so ownership cannot silently disappear.  An unowned
+                // rejection is the ordinary admission refusal.
                 state.terminal = true;
             }
             ReceiptKind::Revoked => {
