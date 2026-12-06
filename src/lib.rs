@@ -9,6 +9,7 @@ pub mod generation;
 pub mod handoff;
 pub mod identity;
 pub mod listener;
+pub mod migration;
 pub mod queue;
 pub mod receipt;
 pub mod verify;

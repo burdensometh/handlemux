@@ -1,0 +1,6 @@
+# Produced by fixtures/legacy/write-v1-crossgen.sh; the same SO_COOKIE value appears in two accept generations and must never be merged.
+1	1	7	0000000000000abc	worker-old	claimed
+1	2	7	0000000000000abc	worker-old	delivered:12
+1	3	9	0000000000000abc	worker-next	claimed
+1	4	9	0000000000000abc	worker-next	closed
+1	5	8	0000000000000def	worker-next	closed
