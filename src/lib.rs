@@ -11,6 +11,7 @@ pub mod identity;
 pub mod listener;
 pub mod queue;
 pub mod receipt;
+pub mod reconcile;
 pub mod verify;
 pub mod worker;
 

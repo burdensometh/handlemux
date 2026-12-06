@@ -3,6 +3,7 @@ use handlemux::handoff::{send_descriptor, LeaseBook};
 use handlemux::identity::IdentityAllocator;
 use handlemux::listener::LoopbackListener;
 use handlemux::receipt::{ReceiptKind, ReceiptLog};
+use handlemux::reconcile::{AcceptanceLedger, TerminalKind};
 use handlemux::{Error, Result};
 use std::env;
 use std::io::{BufRead, BufReader};
@@ -94,6 +95,8 @@ fn run() -> Result<()> {
     let mut generations = GenerationManager::new(1, worker_name)?;
     let mut leases = LeaseBook::default();
     let mut receipts = ReceiptLog::open(receipt_path)?;
+    let entry = address.to_string();
+    let mut ledger = AcceptanceLedger::new();
     println!("READY\t{address}\t{}", child.id());
     for index in 0..max_connections {
         let accepted = listener.accept()?;
@@ -106,6 +109,7 @@ fn run() -> Result<()> {
             0,
             accepted.endpoints.canonical(),
         )?;
+        ledger.record_accepted(&entry, accepted.id, std::time::Instant::now())?;
         let envelope = leases.offer(
             accepted.id,
             worker_name,
@@ -149,6 +153,7 @@ fn run() -> Result<()> {
             0,
             "worker acknowledged descriptor identity",
         )?;
+        ledger.record_handed_over(accepted.id, std::time::Instant::now())?;
         let mut delivered = String::new();
         control_reader.read_line(&mut delivered)?;
         let fields: Vec<_> = delivered.trim_end().split('\t').collect();
@@ -176,6 +181,12 @@ fn run() -> Result<()> {
             bytes,
             "peer half-closed and worker flushed echo",
         )?;
+        ledger.record_terminal(
+            accepted.id,
+            TerminalKind::Closed,
+            "peer half-closed and worker flushed echo",
+            std::time::Instant::now(),
+        )?;
         generations.record_close(accepted.id.accept_generation, &accepted.id.to_string())?;
         leases.finish(accepted.id);
         println!("CLOSED\t{}\t{}", accepted.id, bytes);
@@ -187,6 +198,16 @@ fn run() -> Result<()> {
         return Err(Error::Invariant(format!("worker exited with {status}")));
     }
     generations.check_invariants()?;
+    ledger.check_invariants()?;
+    let totals = ledger.counts();
+    println!(
+        "RECONCILED\t{entry}\taccepted={}\thanded_over={}\tclosed={}\trejected={}\tactive={}",
+        totals.accepted,
+        totals.handed_over,
+        totals.closed,
+        totals.rejected,
+        totals.active()
+    );
     Ok(())
 }
 

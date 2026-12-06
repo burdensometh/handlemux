@@ -122,6 +122,12 @@ impl IdentityRegistry {
             .ok_or_else(|| Error::UnknownConnection(id.to_string()))
     }
 
+    /// Every registered identity, including ones that already reached a
+    /// terminal state, so reconcilers can compare against the full record.
+    pub fn entries(&self) -> impl Iterator<Item = &IdentityEntry> {
+        self.by_id.values()
+    }
+
     fn entry_mut(&mut self, id: ConnectionId) -> Result<&mut IdentityEntry> {
         self.by_id
             .get_mut(&id)

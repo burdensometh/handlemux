@@ -34,5 +34,6 @@ target/release/handlemuxctl legacy fixtures/legacy/receipts-v1.tsv
 - `worker` owns framing, echo and the delivered-byte report.
 - `receipt` persists checksummed v2 evidence and reads the authentic v1 fixture.
 - `verify` independently checks owner and watermark invariants.
+- `reconcile` keeps one acceptance fact per connection per listen entry and accept generation, counts each handover and terminal state once, and reconciles active plus terminal counts against the registered identities.
 
 The frozen baseline implements the normal product path. Author-only fault variants and probes live outside this directory.
