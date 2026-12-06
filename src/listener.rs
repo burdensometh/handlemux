@@ -2,6 +2,7 @@
 
 pub mod admission;
 pub mod batch;
+pub mod register;
 
 use crate::identity::{ConnectionId, EndpointFingerprint, IdentityAllocator};
 use crate::{digest64, Error, Result};

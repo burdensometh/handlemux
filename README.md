@@ -27,6 +27,7 @@ target/release/handlemuxctl legacy fixtures/legacy/receipts-v1.tsv
 ## Library responsibilities
 
 - `listener` binds loopback, accepts and captures `SO_COOKIE` plus local/peer endpoints.
+- `listener::register` commits accept batches into the book and pending queue with per-connection outcomes, closing refused descriptors without disturbing handed-over connections.
 - `identity` allocates the versioned connection identity.
 - `queue` performs bounded priority admission with generation accounting.
 - `generation` separates the new active worker from old draining owners.
